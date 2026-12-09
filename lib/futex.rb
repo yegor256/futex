@@ -64,6 +64,9 @@ class Futex
     @timeout = timeout
     @sleep = sleep
     @lock = lock
+    counts = counter(File.absolute_path(@lock))
+    return unless [File.absolute_path(@path), File.absolute_path(@lock)].include?(counts)
+    raise(ArgumentError, "the counter at #{counts} may not be used as the file #{@path} or as the lock #{@lock}")
   end
 
   # Open the file. By default the file will be locked for exclusive access,
@@ -154,7 +157,7 @@ class Futex
 
   def acquire(path)
     path = File.absolute_path(path)
-    counts = File.join(File.dirname(path), 'futex.lock')
+    counts = counter(path)
     file = nil
     synchronized(counts) do |f|
       file = File.open(path, File::CREAT | File::RDWR)
@@ -172,15 +175,36 @@ class Futex
         FileUtils.rm(path, force: true)
         refs.delete(path)
       end
-      File.write(f.path, serialize(refs))
+      if refs.empty?
+        File.unlink(f.path)
+      else
+        File.write(f.path, serialize(refs))
+      end
     end
   end
 
+  def counter(lock)
+    File.join(File.dirname(lock), ".#{File.basename(lock)}.counts")
+  end
+
   def synchronized(counts)
-    File.open(counts, File::CREAT | File::RDWR) do |f|
-      f.flock(File::LOCK_EX)
-      yield(f)
+    loop do
+      f = File.open(counts, File::CREAT | File::RDWR)
+      begin
+        f.flock(File::LOCK_EX)
+        return yield(f) unless orphaned?(counts, f)
+      ensure
+        f.close
+      end
     end
+  end
+
+  def orphaned?(counts, file)
+    current = File.stat(counts)
+    mine = file.stat
+    current.dev != mine.dev || current.ino != mine.ino
+  rescue Errno::ENOENT
+    true
   end
 
   def serialize(data)

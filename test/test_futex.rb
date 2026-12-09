@@ -138,6 +138,17 @@ class FutexTest < Minitest::Test
     end
   end
 
+  def test_rejects_file_and_lock_aliasing_the_counter
+    Dir.mktmpdir do |dir|
+      counts = File.join(dir, '.secret.lock.counts')
+      ex =
+        assert_raises(ArgumentError) do
+          Futex.new(counts, lock: File.join(dir, 'secret.lock'))
+        end
+      assert_includes(ex.message, 'may not be used', ex)
+    end
+  end
+
   def test_exclusive_and_shared_locking
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'g/e/f/file.txt')
@@ -194,8 +205,21 @@ class FutexTest < Minitest::Test
         File.write(f, 'hey')
         FileUtils.rm(f)
       end
-      refute_path_exists(File.join(dir, 'hey.txt'))
-      refute_path_exists(File.join(dir, 'hey.txt.lock'))
+      assert_equal(2, Dir.new(dir).count)
+    end
+  end
+
+  def test_recreates_counter_after_cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      Futex.new(path).open do |f|
+        File.write(f, 'first')
+      end
+      refute_path_exists(File.join(dir, '.hey.txt.lock.counts'))
+      Futex.new(path).open do |f|
+        File.write(f, 'second')
+      end
+      assert_equal('second', File.read(path))
     end
   end
 
@@ -238,11 +262,52 @@ class FutexTest < Minitest::Test
 
   def test_works_with_broken_counts_file
     Dir.mktmpdir do |dir|
-      File.write(File.join(dir, 'futex.lock'), 'fds')
+      File.write(File.join(dir, '.hey.txt.lock.counts'), 'fds')
       Futex.new(File.join(dir, 'hey.txt')).open do |f|
         File.write(f, 'hey')
       end
       assert_equal('hey', File.read(File.join(dir, 'hey.txt')))
+    end
+  end
+
+  def test_survives_lock_named_as_the_counter
+    Dir.mktmpdir do |dir|
+      acquired = File.join(dir, 'acquired')
+      pid =
+        boot(
+          File.expand_path('../lib', __dir__), dir,
+          FileUtils.mkdir_p(File.join(dir, 'tmp-a')).first,
+          ['try', File.join(dir, 'futex'), '', File.join(dir, 'release'), acquired, '2']
+        )
+      begin
+        wait(pid, 15, 'a futex whose lock is named like the counter must not deadlock')
+        assert_path_exists(acquired, 'the futex must acquire the lock and finish')
+      ensure
+        kill(pid)
+      end
+    end
+  end
+
+  def test_survives_old_counter_name_used_as_a_file
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'data.txt')
+      holder, acquired, release = hold(path)
+      begin
+        acquired.pop
+        Futex.new(File.join(dir, 'futex.lock')).open do |f|
+          File.write(f, 'text')
+        end
+        assert_raises(Futex::CantLock) do
+          Futex.new(path, timeout: 0.1, sleep: 0.01).open
+        end
+        assert_raises(Futex::CantLock) do
+          Futex.new(path, timeout: 0.1, sleep: 0.01).open
+        end
+        assert_includes(File.read("#{path}.lock"), '-ex/', 'the held lock must keep the badge of its holder')
+      ensure
+        release << true
+        reap(holder)
+      end
     end
   end
 
@@ -307,8 +372,14 @@ class FutexTest < Minitest::Test
     refute_path_exists(acquired, msg)
   end
 
-  def wait(pid)
-    _, status = Process.wait2(pid)
+  def wait(pid, seconds = nil, msg = 'the child did not finish in time')
+    status = nil
+    deadline = seconds ? Time.now + seconds : nil
+    until status
+      _, status = Process.waitpid2(pid, Process::WNOHANG)
+      raise(StandardError, msg) if status.nil? && deadline && Time.now > deadline
+      sleep(0.05) if status.nil?
+    end
     assert_equal(0, status.exitstatus)
   end
 
