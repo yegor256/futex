@@ -5,6 +5,7 @@
 
 require 'digest'
 require 'minitest/autorun'
+require 'rbconfig'
 require 'securerandom'
 require 'threads'
 require 'tmpdir'
@@ -58,18 +59,20 @@ class FutexTest < Minitest::Test
   def test_raises_if_cant_lock
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'the/simple/file.txt')
-      Thread.start do
-        Futex.new(path).open do
-          sleep(10)
-        end
+      holder, acquired, release = hold(path)
+      begin
+        acquired.pop
+        sleep(2)
+        ex =
+          assert_raises(Futex::CantLock) do
+            Futex.new(path, timeout: 0.1).open
+          end
+        assert_includes(ex.message, "can't get exclusive access to the file", ex)
+        assert_operator(ex.start, :<, Time.now - 1)
+      ensure
+        release << true
+        reap(holder)
       end
-      sleep(2)
-      ex =
-        assert_raises(Futex::CantLock) do
-          Futex.new(path, timeout: 0.1).open
-        end
-      assert_includes(ex.message, "can't get exclusive access to the file", ex)
-      assert_operator(ex.start, :<, Time.now - 1)
     end
   end
 
@@ -135,6 +138,17 @@ class FutexTest < Minitest::Test
     end
   end
 
+  def test_rejects_file_and_lock_aliasing_the_counter
+    Dir.mktmpdir do |dir|
+      counts = File.join(dir, '.secret.lock.counts')
+      ex =
+        assert_raises(ArgumentError) do
+          Futex.new(counts, lock: File.join(dir, 'secret.lock'))
+        end
+      assert_includes(ex.message, 'may not be used', ex)
+    end
+  end
+
   def test_exclusive_and_shared_locking
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'g/e/f/file.txt')
@@ -195,6 +209,26 @@ class FutexTest < Minitest::Test
     end
   end
 
+  def test_recreates_counter_after_cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      Futex.new(path).open do |f|
+        File.write(f, 'first')
+      end
+      refute_path_exists(File.join(dir, '.hey.txt.lock.counts'))
+      Futex.new(path).open do |f|
+        File.write(f, 'second')
+      end
+      assert_equal('second', File.read(path))
+    end
+  end
+
+  def test_survives_different_tmpdir
+    Dir.mktmpdir do |dir|
+      race(dir)
+    end
+  end
+
   def test_sets_thread_vars
     Dir.mktmpdir do |dir|
       Futex.new(File.join(dir, 'hey.txt')).open do |f|
@@ -227,15 +261,141 @@ class FutexTest < Minitest::Test
   end
 
   def test_works_with_broken_counts_file
-    File.write(Futex::COUNTS, 'fds')
     Dir.mktmpdir do |dir|
+      File.write(File.join(dir, '.hey.txt.lock.counts'), 'fds')
       Futex.new(File.join(dir, 'hey.txt')).open do |f|
-        refute_path_exists(f)
+        File.write(f, 'hey')
+      end
+      assert_equal('hey', File.read(File.join(dir, 'hey.txt')))
+    end
+  end
+
+  def test_survives_lock_named_as_the_counter
+    Dir.mktmpdir do |dir|
+      acquired = File.join(dir, 'acquired')
+      pid =
+        boot(
+          File.expand_path('../lib', __dir__), dir,
+          FileUtils.mkdir_p(File.join(dir, 'tmp-a')).first,
+          ['try', File.join(dir, 'futex'), '', File.join(dir, 'release'), acquired, '2']
+        )
+      begin
+        wait(pid, 15, 'a futex whose lock is named like the counter must not deadlock')
+        assert_path_exists(acquired, 'the futex must acquire the lock and finish')
+      ensure
+        kill(pid)
+      end
+    end
+  end
+
+  def test_survives_old_counter_name_used_as_a_file
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'data.txt')
+      holder, acquired, release = hold(path)
+      begin
+        acquired.pop
+        Futex.new(File.join(dir, 'futex.lock')).open do |f|
+          File.write(f, 'text')
+        end
+        assert_raises(Futex::CantLock) do
+          Futex.new(path, timeout: 0.1, sleep: 0.01).open
+        end
+        assert_raises(Futex::CantLock) do
+          Futex.new(path, timeout: 0.1, sleep: 0.01).open
+        end
+        assert_includes(File.read("#{path}.lock"), '-ex/', 'the held lock must keep the badge of its holder')
+      ensure
+        release << true
+        reap(holder)
       end
     end
   end
 
   private
+
+  def race(dir)
+    lib = File.expand_path('../lib', __dir__)
+    path = File.join(dir, 'data.txt')
+    lock = "#{path}.lock"
+    homes = %w[a b c d].map { |n| FileUtils.mkdir_p(File.join(dir, "tmp-#{n}")).first }
+    held = File.join(dir, 'held')
+    release = File.join(dir, 'release')
+    acquired = File.join(dir, 'acquired')
+    holder = nil
+    begin
+      holder = boot(lib, dir, homes[0], ['hold', path, held, release, acquired, '60'])
+      await(held, 'holder failed to acquire the lock')
+      inode = File.stat(lock).ino
+      contender(lib, dir, homes[1], path, release, acquired, '1', 'first contender took the lock')
+      assert_equal(inode, File.stat(lock).ino)
+      contender(lib, dir, homes[2], path, release, acquired, '2', 'second contender took the lock')
+      assert_equal(inode, File.stat(lock).ino)
+      File.write(release, 'go')
+      wait(holder)
+      wait(boot(lib, dir, homes[3], ['try', path, '', release, acquired, '5']))
+      await(acquired, 'late contender failed to acquire the released lock')
+    ensure
+      kill(holder)
+    end
+  end
+
+  def boot(lib, dir, home, args)
+    worker = File.join(dir, 'worker.rb')
+    File.write(worker, script) unless File.exist?(worker)
+    Process.spawn({ 'TMPDIR' => home }, RbConfig.ruby, '-I', lib, worker, *args)
+  end
+
+  def script
+    <<~RUBY
+      require 'tmpdir'
+      require 'futex'
+      mode, path, held, release, acquired, timeout = ARGV
+      if mode == 'hold'
+        Futex.new(path).open do
+          File.write(held, Process.pid.to_s)
+          sleep(0.05) until File.exist?(release)
+        end
+      else
+        begin
+          Futex.new(path, timeout: Float(timeout), sleep: 0.01).open do
+            File.write(acquired, Process.pid.to_s)
+          end
+        rescue Futex::CantLock
+          nil
+        end
+      end
+    RUBY
+  end
+
+  def contender(lib, dir, home, path, release, acquired, timeout, msg)
+    wait(boot(lib, dir, home, ['try', path, '', release, acquired, timeout]))
+    refute_path_exists(acquired, msg)
+  end
+
+  def wait(pid, seconds = nil, msg = 'the child did not finish in time')
+    status = nil
+    deadline = seconds ? Time.now + seconds : nil
+    until status
+      _, status = Process.waitpid2(pid, Process::WNOHANG)
+      raise(StandardError, msg) if status.nil? && deadline && Time.now > deadline
+      sleep(0.05) if status.nil?
+    end
+    assert_equal(0, status.exitstatus)
+  end
+
+  def kill(pid)
+    return if pid.nil?
+    Process.kill('KILL', pid)
+    Process.waitpid(pid)
+  rescue Errno::ESRCH, Errno::ECHILD
+    nil
+  end
+
+  def await(file, msg)
+    deadline = Time.now + 10
+    sleep(0.05) until File.exist?(file) || Time.now > deadline
+    assert_path_exists(file, msg)
+  end
 
   # Starts a background thread that acquires the lock at +path+ and keeps
   # it until something is pushed into the release queue. Returns the holder
