@@ -249,6 +249,18 @@ class FutexTest < Minitest::Test
     end
   end
 
+  def test_rejects_symlink_to_absent_counter_file
+    Dir.mktmpdir do |dir|
+      tmp = File.join(dir, 'tmp')
+      work = File.join(dir, 'work')
+      FileUtils.mkdir_p(tmp)
+      FileUtils.mkdir_p(work)
+      FileUtils.ln_s(File.join(tmp, 'futex.lock'), File.join(tmp, 'alias.lock'))
+      status, out, err = sandbox(dangling(work, tmp))
+      assert_equal(0, status, "stdout: #{out}\nstderr: #{err}")
+    end
+  end
+
   private
 
   # Starts a background thread that acquires the lock at +path+ and keeps
@@ -331,6 +343,34 @@ class FutexTest < Minitest::Test
       end
       unless File.read(counts) == '{"other":2}'
         abort('the counter file is broken: ' + File.read(counts))
+      end
+      unless File.read(File.join(#{work.inspect}, 'g.txt')) == 'ok'
+        abort('an unrelated lock did not work')
+      end
+    RUBY
+  end
+
+  # A script for the child process, which sets its temporary directory
+  # to +tmp+ before loading Futex, with the counter file NOT existing yet,
+  # tries to lock through a symlink pointing at that absent counter file,
+  # proves the rejection happens before the counter file is created, then
+  # proves an unrelated lock still works.
+  def dangling(work, tmp)
+    <<~RUBY
+      ENV['TMPDIR'] = #{tmp.inspect}
+      require 'tmpdir'
+      require 'futex'
+      counts = File.join(Dir.tmpdir, 'futex.lock')
+      abort('the counter file was pre-created') if File.exist?(counts)
+      begin
+        Futex.new(File.join(#{work.inspect}, 'f.txt'), lock: File.join(Dir.tmpdir, 'alias.lock')).open
+        abort('a dangling symlink to the counter file was accepted')
+      rescue ArgumentError => e
+        abort('wrong error message: ' + e.message) unless e.message.include?('reserved by Futex')
+      end
+      abort('the counter file was created before the rejection') if File.exist?(counts)
+      Futex.new(File.join(#{work.inspect}, 'g.txt')).open do |f|
+        File.write(f, 'ok')
       end
       unless File.read(File.join(#{work.inspect}, 'g.txt')) == 'ok'
         abort('an unrelated lock did not work')

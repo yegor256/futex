@@ -158,8 +158,23 @@ class Futex
   def lockable(path)
     lock = File.absolute_path(path)
     counter = File.absolute_path(COUNTS)
-    return unless lock == counter || File.identical?(lock, counter)
+    return unless lock == counter || File.identical?(lock, counter) || symlinked?(lock, counter)
     raise(ArgumentError, "The lock file #{lock} is reserved by Futex")
+  end
+
+  # Returns true if +lock+ is a symlink, maybe dangling, that points to the
+  # +counter+ file directly or through a chain of symlinks. The file at the
+  # end of the chain may not exist yet, which is invisible to
+  # <tt>File.identical?</tt>.
+  def symlinked?(lock, counter)
+    target = lock
+    seen = []
+    while File.symlink?(target) && !seen.include?(target)
+      seen << target
+      target = File.expand_path(File.readlink(target), File.dirname(target))
+      return true if target == counter || File.identical?(target, counter)
+    end
+    false
   end
 
   def acquire(path)
