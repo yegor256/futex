@@ -58,18 +58,20 @@ class FutexTest < Minitest::Test
   def test_raises_if_cant_lock
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'the/simple/file.txt')
-      Thread.start do
-        Futex.new(path).open do
-          sleep(10)
-        end
+      holder, acquired, release = hold(path)
+      begin
+        acquired.pop
+        sleep(2)
+        ex =
+          assert_raises(Futex::CantLock) do
+            Futex.new(path, timeout: 0.1).open
+          end
+        assert_includes(ex.message, "can't get exclusive access to the file", ex)
+        assert_operator(ex.start, :<, Time.now - 1)
+      ensure
+        release << true
+        reap(holder)
       end
-      sleep(2)
-      ex =
-        assert_raises(Futex::CantLock) do
-          Futex.new(path, timeout: 0.1).open
-        end
-      assert_includes(ex.message, "can't get exclusive access to the file", ex)
-      assert_operator(ex.start, :<, Time.now - 1)
     end
   end
 
@@ -279,6 +281,139 @@ class FutexTest < Minitest::Test
     end
   end
 
+  def test_keeps_reference_when_publication_fails
+    cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      lock = "#{path}.lock"
+      holder, acquired, release = hold(path)
+      begin
+        acquired.pop
+        assert_equal(
+          'disk full',
+          assert_raises(IOError) do
+            fake_client(path, 'disk full').open
+          end.message
+        )
+        assert_equal({ lock => 1 }, JSON.parse(File.read(Futex::DATA)))
+      ensure
+        release << true
+        reap(holder)
+        cleanup
+      end
+    end
+  end
+
+  def test_keeps_waiter_on_the_same_inode
+    cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      lock = "#{path}.lock"
+      holder, acquired, release = hold(path)
+      got = Queue.new
+      waiter = nil
+      begin
+        acquired.pop
+        assert_raises(IOError) do
+          fake_client(path, 'disk full').open
+        end
+        waiter =
+          Thread.start do
+            Futex.new(path, timeout: 30).open do
+              got << File.stat(lock).ino
+              File.write(path, 'done')
+            end
+          end
+        await(JSON.parse(File.read(Futex::DATA)), lock, 2)
+        release << true
+        assert_equal(File.stat(lock).ino, got.pop)
+        waiter.join(15)
+        assert_equal('done', File.read(path))
+      ensure
+        release << true
+        reap(holder, waiter)
+        cleanup
+      end
+    end
+  end
+
+  def test_keeps_lock_when_decrement_fails
+    cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      lock = "#{path}.lock"
+      client = Futex.new(path)
+      begin
+        assert_raises(IOError) do
+          client.open do
+            client.define_singleton_method(:save) { |_refs| raise(IOError, 'interrupted') }
+          end
+        end
+        assert_path_exists(lock)
+        assert_equal({ lock => 1 }, JSON.parse(File.read(Futex::DATA)))
+      ensure
+        cleanup
+      end
+    end
+  end
+
+  def test_rejects_new_client_on_legacy_clients
+    cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      lock = "#{path}.lock"
+      holder = fake_lock(lock)
+      holder.flock(File::LOCK_EX)
+      begin
+        rejects(path, lock)
+      ensure
+        fake_unlock(holder, lock)
+        cleanup
+      end
+    end
+  end
+
+  def test_rejects_new_client_on_legacy_waiter
+    cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      lock = "#{path}.lock"
+      holder = fake_lock(lock)
+      holder.flock(File::LOCK_EX)
+      waiter, ready, release = fake_waiter(lock)
+      begin
+        await(fake_counts, lock, 2)
+        rejects(path, lock)
+        fake_unlock(holder, lock)
+        assert_equal(File.stat(lock).ino, ready.pop)
+        rejects(path, lock)
+      ensure
+        release << true
+        reap(waiter)
+        cleanup
+      end
+    end
+  end
+
+  def test_locks_after_legacy_clients_drain
+    cleanup
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'hey.txt')
+      lock = "#{path}.lock"
+      holder = fake_lock(lock)
+      holder.flock(File::LOCK_EX)
+      fake_unlock(holder, lock)
+      refute_path_exists(lock)
+      Futex.new(path).open do |f|
+        File.write(f, 'after transition')
+        assert_path_exists(Futex::DATA)
+      end
+      assert_empty(JSON.parse(File.read(Futex::DATA)))
+    end
+  ensure
+    cleanup
+  end
+
   private
 
   # Starts a background thread that acquires the lock at +path+ and keeps
@@ -312,5 +447,88 @@ class FutexTest < Minitest::Test
 
   def hash(text)
     Digest::SHA256.hexdigest(text)
+  end
+
+  def fake_client(path, message)
+    client = Futex.new(path)
+    client.define_singleton_method(:save) { |_refs| raise(IOError, message) }
+    client
+  end
+
+  def await(refs, lock, count)
+    100.times do
+      break if refs[lock] == count
+      sleep(0.05)
+    end
+  end
+
+  def fake_counts
+    raw = File.read(Futex::COUNTS)
+    raw.empty? ? {} : JSON.parse(raw)
+  end
+
+  def fake_lock(lock)
+    file = nil
+    File.open(Futex::COUNTS, File::CREAT | File::RDWR) do |counts|
+      counts.flock(File::LOCK_EX)
+      file = File.open(lock, File::CREAT | File::RDWR)
+      path = File.absolute_path(lock)
+      refs = fake_counts
+      refs[path] = (refs[path] || 0) + 1
+      File.write(Futex::COUNTS, refs.to_json)
+    end
+    file
+  end
+
+  def fake_unlock(file, lock)
+    File.open(Futex::COUNTS, File::CREAT | File::RDWR) do |counts|
+      counts.flock(File::LOCK_EX)
+      file.close
+      path = File.absolute_path(lock)
+      refs = fake_counts
+      refs[path] = (refs[path] || 1) - 1
+      if refs[path].zero?
+        FileUtils.rm(lock, force: true)
+        refs.delete(path)
+      end
+      File.write(Futex::COUNTS, refs.to_json)
+    end
+  end
+
+  def fake_waiter(lock)
+    ready = Queue.new
+    release = Queue.new
+    [
+      Thread.start do
+        fd = fake_lock(lock)
+        fd.flock(File::LOCK_EX)
+        ready << File.stat(lock).ino
+        release.pop
+        fake_unlock(fd, lock)
+      end,
+      ready,
+      release
+    ]
+  end
+
+  def rejects(path, lock)
+    before = { data: snapshot, inode: File.stat(lock).ino }
+    ex =
+      assert_raises(Futex::LegacyClients) do
+        Futex.new(path, timeout: 0.5).open
+      end
+    assert_includes(ex.message, 'legacy', ex)
+    assert_equal(before[:data], snapshot)
+    assert_equal(before[:inode], File.stat(lock).ino)
+  end
+
+  def cleanup
+    FileUtils.rm_f(Futex::DATA)
+    FileUtils.rm_f(Futex::COUNTS)
+    FileUtils.rm_f(Futex::SYNC)
+  end
+
+  def snapshot
+    File.exist?(Futex::DATA) ? File.read(Futex::DATA) : 'absent'
   end
 end

@@ -50,8 +50,14 @@ class Futex
     end
   end
 
+  # Raised when clients of a previous futex version are still using the
+  # shared counts file, because counts kept by two incompatible protocols
+  # let one side delete lock files the other side is still holding.
+  class LegacyClients < StandardError; end
+
   COUNTS = File.join(Dir.tmpdir, 'futex.lock').freeze
   DATA = File.join(Dir.tmpdir, 'futex.counts').freeze
+  SYNC = File.join(Dir.tmpdir, 'futex.sync').freeze
 
   # Creates a new instance of the class.
   def initialize(
@@ -82,12 +88,12 @@ class Futex
   # it <a href="http://man7.org/linux/man-pages/man2/flock.2.html">here</a>.
   def open(exclusive = true)
     FileUtils.mkdir_p(File.dirname(@lock))
+    guard = admit
     step = [Integer(1 / Float(@sleep)), 1].max
     start = Time.now
     prefix = exclusive ? '' : 'non-'
     b = badge(exclusive)
-    Thread.current.thread_variable_set(:futex_lock, @lock)
-    Thread.current.thread_variable_set(:futex_badge, b)
+    mark(b)
     acquire(@lock) do |f|
       cycle = 0
       loop do
@@ -123,10 +129,8 @@ class Futex
       (block_given? ? yield(@path) : nil)
     end
   ensure
-    Thread.current.thread_variable_set(:futex_cycle, nil)
-    Thread.current.thread_variable_set(:futex_time, nil)
-    Thread.current.thread_variable_set(:futex_lock, nil)
-    Thread.current.thread_variable_set(:futex_badge, nil)
+    unmark
+    guard&.close
   end
 
   private
@@ -135,6 +139,32 @@ class Futex
     tname = Thread.current.name
     tname = 'nil' if tname.nil?
     "##{Process.pid}-#{exclusive ? 'ex' : 'sh'}/#{tname}[#{caller(2..2).first}]"
+  end
+
+  def mark(badge)
+    Thread.current.thread_variable_set(:futex_lock, @lock)
+    Thread.current.thread_variable_set(:futex_badge, badge)
+  end
+
+  def unmark
+    Thread.current.thread_variable_set(:futex_cycle, nil)
+    Thread.current.thread_variable_set(:futex_time, nil)
+    Thread.current.thread_variable_set(:futex_lock, nil)
+    Thread.current.thread_variable_set(:futex_badge, nil)
+  end
+
+  def admit
+    guard = File.open(COUNTS, File::CREAT | File::RDWR)
+    guard.flock(File::LOCK_SH)
+    if legacy?
+      guard.close
+      raise(
+        LegacyClients,
+        "legacy futex clients still keep their reference counts in #{COUNTS}, " \
+        "stop or upgrade them before locking #{@path}"
+      )
+    end
+    guard
   end
 
   def age(time)
@@ -158,28 +188,35 @@ class Futex
   def acquire(path)
     path = File.absolute_path(path)
     file = nil
+    registered = false
     synchronized do
       file = File.open(path, File::CREAT | File::RDWR)
       refs = File.exist?(DATA) ? deserialize(File.read(DATA)) : {}
       refs[path] = (refs[path] || 0) + 1
-      save(refs)
+      Thread.handle_interrupt(Exception => :never) do
+        save(refs)
+        registered = true
+      end
     end
     yield(file)
   ensure
     synchronized do
       file&.close
+      next unless registered
       refs = File.exist?(DATA) ? deserialize(File.read(DATA)) : {}
-      refs[path] = (refs[path] || 1) - 1
-      if refs[path].zero?
-        FileUtils.rm(path, force: true)
+      count = (refs[path] || 1) - 1
+      if count.zero?
         refs.delete(path)
+      else
+        refs[path] = count
       end
       save(refs)
+      FileUtils.rm(path, force: true) if count.zero?
     end
   end
 
   def synchronized
-    File.open(COUNTS, File::CREAT | File::RDWR) do |f|
+    File.open(SYNC, File::CREAT | File::RDWR) do |f|
       f.flock(File::LOCK_EX)
       yield
     end
@@ -201,5 +238,14 @@ class Futex
     refs = JSON.parse(data)
     raise(JSON::ParserError, "counts at #{DATA} are corrupt") unless refs.is_a?(Hash)
     refs
+  end
+
+  def legacy?
+    raw = File.read(COUNTS).strip
+    return false if raw.empty?
+    refs = JSON.parse(raw)
+    !refs.is_a?(Hash) || !refs.empty?
+  rescue JSON::ParserError
+    true
   end
 end
