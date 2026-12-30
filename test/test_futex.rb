@@ -263,6 +263,47 @@ class FutexTest < Minitest::Test
     end
   end
 
+  def test_logs_held_time_with_slow_logger
+    Dir.mktmpdir do |dir|
+      log = StringIO.new
+      def log.puts(msg)
+        super
+        sleep(0.5) if msg.start_with?('Locked by')
+      end
+      Futex.new(File.join(dir, 'hey.txt'), log: log, logging: true).open do
+        sleep(0.05)
+      end
+      held = log.string.match(/Unlocked by .* in (\d+(?:\.\d+)?)(μs|ms|s), exclusive:/)
+      refute_nil(held)
+      assert_operator({ 'μs' => 1e-6, 'ms' => 1e-3, 's' => 1 }.fetch(held[2]) * Float(held[1]), :>=, 0.4)
+    end
+  end
+
+  def test_cleans_thread_state_when_unlock_log_fails
+    Dir.mktmpdir do |dir|
+      assert_raises(IOError) do
+        Futex.new(File.join(dir, 'hey.txt'), log: failsink, logging: true).open do
+          sleep(0.01)
+        end
+      end
+      assert_nil(Thread.current.thread_variable_get(:futex_lock))
+      assert_nil(Thread.current.thread_variable_get(:futex_badge))
+    end
+  end
+
+  def test_preserves_block_error_when_unlock_log_fails
+    Dir.mktmpdir do |dir|
+      assert_equal(
+        'boom',
+        assert_raises(RuntimeError) do
+          Futex.new(File.join(dir, 'hey.txt'), log: failsink, logging: true).open do
+            raise(RuntimeError, 'boom')
+          end
+        end.message
+      )
+    end
+  end
+
   def test_works_with_broken_counts_file
     File.write(Futex::COUNTS, 'fds')
     Dir.mktmpdir do |dir|
@@ -309,5 +350,14 @@ class FutexTest < Minitest::Test
 
   def events(log)
     log.string.split("\n").map { |line| line[/\A(Locked by|Unlocked by)/] || line }
+  end
+
+  def failsink
+    Class.new(StringIO) do
+      def puts(msg)
+        raise(IOError, 'sink is closed') if msg.start_with?('Unlocked by')
+        super
+      end
+    end.new
   end
 end

@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2018-2026 Yegor Bugayenko
 # SPDX-License-Identifier: MIT
 
+require 'English'
 require 'fileutils'
 require 'json'
 require 'singleton'
@@ -92,6 +93,7 @@ class Futex
       cycle = 0
       loop do
         if f.flock((exclusive ? File::LOCK_EX : File::LOCK_SH) | File::LOCK_NB)
+          acquired = Time.now
           Thread.current.thread_variable_set(:futex_cycle, nil)
           Thread.current.thread_variable_set(:futex_time, nil)
           break
@@ -119,15 +121,10 @@ class Futex
       end
       debug("Locked by #{b} in #{age(start)}, #{prefix}exclusive: #{@path} (attempt no.#{cycle})")
       File.write(@lock, b)
-      acquired = Time.now
       (block_given? ? yield(@path) : nil)
     end
   ensure
-    debug("Unlocked by #{b} in #{age(acquired)}, #{prefix}exclusive: #{@path}") if acquired
-    Thread.current.thread_variable_set(:futex_cycle, nil)
-    Thread.current.thread_variable_set(:futex_time, nil)
-    Thread.current.thread_variable_set(:futex_lock, nil)
-    Thread.current.thread_variable_set(:futex_badge, nil)
+    finish(acquired, b, prefix)
   end
 
   private
@@ -136,6 +133,20 @@ class Futex
     tname = Thread.current.name
     tname = 'nil' if tname.nil?
     "##{Process.pid}-#{exclusive ? 'ex' : 'sh'}/#{tname}[#{caller(2..2).first}]"
+  end
+
+  def finish(acquired, badge, prefix)
+    origin = $ERROR_INFO
+    begin
+      debug("Unlocked by #{badge} in #{age(acquired)}, #{prefix}exclusive: #{@path}") if acquired
+    rescue StandardError => e
+      raise(origin || e)
+    ensure
+      Thread.current.thread_variable_set(:futex_cycle, nil)
+      Thread.current.thread_variable_set(:futex_time, nil)
+      Thread.current.thread_variable_set(:futex_lock, nil)
+      Thread.current.thread_variable_set(:futex_badge, nil)
+    end
   end
 
   def age(time)
